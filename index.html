@@ -1,0 +1,1313 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>新娘快飞 — Wedding Flappy</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { display: flex; justify-content: center; align-items: center; }
+  canvas { display: block; image-rendering: auto; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+
+// ═══════════════════════════════════════════════════════
+//  CONFIG
+// ═══════════════════════════════════════════════════════
+const W = 400, H = 600;
+const GRAVITY     = 0.45;
+const FLAP_VEL    = -7.5;
+const PIPE_W      = 60;
+const GAP         = 150;
+const PIPE_SPEED  = 3;
+const PIPE_INTERVAL = 1800;
+const BOUQUET_INTERVAL = 4000;
+
+const SKINS = [
+  { id: 'classic',  name: '经典白纱', dress: '#fff', veil: '#f8f8ff', blush: '#ffb6c1', crown: '#ffd700', unlocked: true  },
+  { id: 'rose',     name: '玫瑰红裙', dress: '#e74c6f', veil: '#fce4ec', blush: '#ff8a80', crown: '#ffd700', unlocked: false, unlockText: '收集 5 个捧花'   },
+  { id: 'ocean',    name: '海洋蓝纱', dress: '#5dade2', veil: '#e3f2fd', blush: '#90caf9', crown: '#c0c0c0', unlocked: false, unlockText: '得分达到 30'    },
+  { id: 'golden',   name: '金色华服', dress: '#f39c12', veil: '#fff8e1', blush: '#ffe082', crown: '#ff6f00', unlocked: false, unlockText: '得分达到 50'    },
+];
+
+let bestScore    = parseInt(localStorage.getItem('wf_best') || '0');
+let curSkinIdx   = parseInt(localStorage.getItem('wf_skin') || '0');
+let totalBouquets = parseInt(localStorage.getItem('wf_bouquets') || '0');
+let unlockedSkins = JSON.parse(localStorage.getItem('wf_unlocked') || '["classic"]');
+SKINS.forEach(s => { if (unlockedSkins.includes(s.id)) s.unlocked = true; });
+
+function saveProgress() {
+  localStorage.setItem('wf_best', bestScore);
+  localStorage.setItem('wf_skin', curSkinIdx);
+  localStorage.setItem('wf_bouquets', totalBouquets);
+  localStorage.setItem('wf_unlocked', JSON.stringify(unlockedSkins));
+}
+
+// ═══════════════════════════════════════════════════════
+//  CANVAS & INPUT
+// ═══════════════════════════════════════════════════════
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+let scale = 1, offX = 0, offY = 0;
+
+function resize() {
+  const r  = Math.min(innerWidth / W, innerHeight / H);
+  scale = r;
+  canvas.width  = W * r;
+  canvas.height = H * r;
+  offX = (innerWidth  - canvas.width)  / 2;
+  offY = (innerHeight - canvas.height) / 2;
+  canvas.style.marginLeft = offX + 'px';
+  canvas.style.marginTop  = offY + 'px';
+}
+resize();
+addEventListener('resize', resize);
+
+let inputX = 0, inputY = 0, inputDown = false, inputJust = false;
+
+function coords(e) {
+  const t = e.touches ? e.touches[0] || e.changedTouches[0] : e;
+  const rect = canvas.getBoundingClientRect();
+  inputX = (t.clientX - rect.left) / scale;
+  inputY = (t.clientY - rect.top)  / scale;
+}
+
+canvas.addEventListener('mousedown',  e => { coords(e); inputDown = true; inputJust = true; });
+canvas.addEventListener('mouseup',    () => inputDown = false);
+canvas.addEventListener('touchstart', e => { e.preventDefault(); coords(e); inputDown = true; inputJust = true; }, { passive: false });
+canvas.addEventListener('touchend',   e => { e.preventDefault(); inputDown = false; }, { passive: false });
+addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); inputJust = true; inputDown = true; } });
+addEventListener('keyup',   e => { if (e.code === 'Space') inputDown = false; });
+
+// ═══════════════════════════════════════════════════════
+//  UTILS
+// ═══════════════════════════════════════════════════════
+const lerp  = (a, b, t) => a + (b - a) * Math.max(0, Math.min(1, t));
+const lerpC = (c1, c2, t) => {
+  t = Math.max(0, Math.min(1, t));
+  const p = (s, i) => Math.round(parseInt(s.slice(1 + i * 2, 3 + i * 2), 16) * (1 - t) + parseInt(s2.slice(1 + i * 2, 3 + i * 2), 16) * t);
+  const s2 = c2;
+  return `rgb(${p(c1,0)},${p(c1,1)},${p(c1,2)})`;
+};
+
+function triArea(ax, ay, bx, by, cx, cy) {
+  return Math.abs((ax * (by - cy) + bx * (cy - ay) + cx * (ay - by)) / 2);
+}
+
+function pointInTri(px, py, ax, ay, bx, by, cx, cy) {
+  const A  = triArea(ax, ay, bx, by, cx, cy);
+  const a1 = triArea(px, py, bx, by, cx, cy);
+  const a2 = triArea(ax, ay, px, py, cx, cy);
+  const a3 = triArea(ax, ay, bx, by, px, py);
+  return Math.abs(A - a1 - a2 - a3) < 1;
+}
+
+function polyRectOverlap(pts, rx, ry, rw, rh) {
+  for (const p of pts)
+    if (p.x >= rx && p.x <= rx + rw && p.y >= ry && p.y <= ry + rh) return true;
+  const corners = [[rx,ry],[rx+rw,ry],[rx+rw,ry+rh],[rx,ry+rh]];
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    for (const [cx, cy] of corners)
+      if (pointInTri(cx, cy, a.x, a.y, b.x, b.y, rx, ry)) return true;
+  }
+  return false;
+}
+
+function rectOverlap(x1, y1, w1, h1, x2, y2, w2, h2) {
+  return x1 < x2 + w2 && x1 + w1 > x2 && y1 < y2 + h2 && y1 + h1 > y2;
+}
+
+// ═══════════════════════════════════════════════════════
+//  BRIDE
+// ═══════════════════════════════════════════════════════
+const bride = {
+  x: 120, y: 0, vy: 0, rot: 0, targetRot: 0,
+  flapFrame: 0, runFrame: 0,
+  reset() { this.y = H / 2; this.vy = 0; this.rot = 0; this.flapFrame = 0; this.runFrame = 0; },
+  get skin() { return SKINS[curSkinIdx]; },
+  get w()   { return 50; },
+  get h()   { return 60; },
+  get cx()  { return this.x + this.w / 2; },
+  get cy()  { return this.y + this.h / 2; },
+
+  flap() {
+    this.vy = FLAP_VEL;
+    this.flapFrame = 10;
+    this.targetRot = -0.5;
+  },
+
+  update(dt) {
+    this.vy += GRAVITY * dt;
+    this.y  += this.vy * dt;
+    this.flapFrame = Math.max(0, this.flapFrame - dt);
+    this.runFrame += 0.15 * dt;
+    if (this.vy > 0) this.targetRot = Math.min(1.5, this.vy * 0.12);
+    this.rot += (this.targetRot - this.rot) * 0.1 * dt;
+  },
+
+  draw() {
+    const { skin, cx: cx2, cy: cy2, flapFrame: ff, rot } = this;
+    ctx.save();
+    ctx.translate(cx2, cy2);
+    ctx.rotate(rot);
+
+    // Veil
+    ctx.fillStyle = skin.veil;
+    ctx.globalAlpha = 0.7;
+    const vw = 20 + Math.sin(Date.now() / 200) * 3;
+    ctx.beginPath();
+    ctx.moveTo(0, -14);
+    ctx.quadraticCurveTo(-vw, 0, -vw + 5, 20);
+    ctx.lineTo(5, 0);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // Dress body
+    ctx.fillStyle = skin.dress;
+    ctx.beginPath();
+    ctx.moveTo(-12, -2);
+    ctx.quadraticCurveTo(-18, 22, -22, 35);
+    ctx.lineTo(22, 35);
+    ctx.quadraticCurveTo(18, 22, 12, -2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.1)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Dress bottom ruffle
+    ctx.fillStyle = lerpC(skin.dress, '#000000', 0.08);
+    ctx.beginPath();
+    const ruffles = 6;
+    for (let i = 0; i <= ruffles; i++) {
+      const rx2 = -22 + (44 / ruffles) * i;
+      const ry2 = 35 + (i % 2 ? 5 : 0);
+      if (i === 0) ctx.moveTo(rx2, ry2);
+      else ctx.lineTo(rx2, ry2);
+    }
+    ctx.lineTo(22, 33);
+    ctx.lineTo(-22, 33);
+    ctx.closePath();
+    ctx.fill();
+
+    // Necklace
+    ctx.strokeStyle = '#ffd700';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 5, 8, 0.3, Math.PI - 0.3);
+    ctx.stroke();
+    ctx.fillStyle = '#ff69b4';
+    ctx.beginPath();
+    ctx.arc(0, 12, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Head
+    ctx.fillStyle = '#ffdbac';
+    ctx.beginPath();
+    ctx.arc(0, -14, 14, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Hair
+    ctx.fillStyle = '#4a2800';
+    ctx.beginPath();
+    ctx.arc(0, -18, 14, -Math.PI, 0);
+    ctx.fill();
+
+    // Blush
+    ctx.fillStyle = skin.blush;
+    ctx.globalAlpha = 0.5;
+    ctx.beginPath(); ctx.arc(-9, -10, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(9, -10, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // Eyes
+    ctx.fillStyle = '#2c1810';
+    ctx.beginPath(); ctx.ellipse(-5, -14, 2.5, 3.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(5, -14, 2.5, 3.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(-4.5, -15.5, 1.2, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(5.5, -15.5, 1.2, 0, Math.PI * 2); ctx.fill();
+
+    // Smile
+    ctx.strokeStyle = '#c0392b';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(0, -11, 5, 0.2, Math.PI - 0.2);
+    ctx.stroke();
+
+    // Crown
+    ctx.fillStyle = skin.crown;
+    ctx.beginPath();
+    ctx.moveTo(-10, -27);
+    ctx.lineTo(-7, -33); ctx.lineTo(-4, -27);
+    ctx.lineTo(0, -35);  ctx.lineTo(4, -27);
+    ctx.lineTo(7, -33);  ctx.lineTo(10, -27);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ff69b4';
+    ctx.beginPath(); ctx.arc(0, -30, 2, 0, Math.PI * 2); ctx.fill();
+
+    // Arms
+    ctx.strokeStyle = '#ffdbac';
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    const armUp = ff > 0 ? -6 : 2;
+    ctx.beginPath(); ctx.moveTo(-12, 5); ctx.lineTo(-20, 5 + armUp); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(12, 5);  ctx.lineTo(22, 5 + armUp);  ctx.stroke();
+
+    // Bouquet in hand
+    ctx.fillStyle = '#ff69b4';
+    ctx.beginPath(); ctx.arc(23, 3 + armUp, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(21, 1 + armUp, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffd700';
+    ctx.beginPath(); ctx.arc(25, 1 + armUp, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#228b22';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(23, 7 + armUp); ctx.lineTo(23, 13 + armUp); ctx.stroke();
+
+    ctx.restore();
+  },
+
+  collisionRect() {
+    return { x: this.x + 5, y: this.y + 5, w: this.w - 10, h: this.h - 10 };
+  }
+};
+
+// ═══════════════════════════════════════════════════════
+//  PARTICLES
+// ═══════════════════════════════════════════════════════
+const particles = [];
+
+function spawnParticles(x, y, color, count, spread) {
+  for (let i = 0; i < count; i++)
+    particles.push({
+      x, y, vx: (Math.random() - 0.5) * spread,
+      vy: (Math.random() - 0.8) * spread,
+      r: 2 + Math.random() * 3, color,
+      life: 60 + Math.random() * 40
+    });
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x    += p.vx * dt;
+    p.y    += p.vy * dt;
+    p.vy   += 0.1 * dt;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = p.life / 60;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ═══════════════════════════════════════════════════════
+//  OBSTACLES
+// ═══════════════════════════════════════════════════════
+const obstacles = [];
+let lastPipe = 0, lastBouquet = 0;
+
+function spawnObstacle() {
+  const gapCenter = 100 + Math.random() * (H - 250);
+  obstacles.push({
+    x: W + 50, gapCenter, gap: GAP, type: Math.floor(Math.random() * 4),
+    passed: false, guests: Array.from({ length: 3 }, (_, i) => ({
+      x: 10 + i * 15, baseY: 0, frame: Math.random() * 100
+    }))
+  });
+}
+
+function spawnBouquetItem() {
+  obstacles.push({
+    x: W + 50, y: 60 + Math.random() * (H - 170),
+    isBouquet: true, collected: false, bobPhase: Math.random() * Math.PI * 2
+  });
+}
+
+// ── Draw helpers ─────────────────────────────────────
+
+function drawChampagneTower(x, gapCenter, gap) {
+  const topH = gapCenter - gap / 2;
+  const botY = gapCenter + gap / 2;
+
+  // Top pipe
+  const g1 = ctx.createLinearGradient(x, 0, x + PIPE_W, 0);
+  g1.addColorStop(0, '#c0a060'); g1.addColorStop(0.5, '#f0d890'); g1.addColorStop(1, '#c0a060');
+  ctx.fillStyle = g1;
+  ctx.fillRect(x, 0, PIPE_W, topH);
+  ctx.fillStyle = '#e8c860';
+  ctx.fillRect(x - 4, topH - 25, PIPE_W + 8, 25);
+
+  // Glasses on top pipe
+  for (let row = 0; row < 3; row++) {
+    const gy = topH - 28 - row * 16;
+    if (gy < 5) break;
+    const count = 3 - row;
+    for (let i = 0; i < count; i++) {
+      const gx = x + PIPE_W / 2 - (count - 1) * 8 + i * 16;
+      drawGlass(gx, gy);
+    }
+  }
+
+  // Bubbles
+  for (let i = 0; i < 6; i++) {
+    const bx = x + 8 + Math.sin(Date.now() / 300 + i) * 15 + i * 7;
+    const by = topH - 40 - i * 12 + Math.sin(Date.now() / 400 + i * 2) * 5;
+    if (by > 0) {
+      ctx.globalAlpha = 0.4;
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(bx, by, 3 + i * 0.5, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // Bottom pipe
+  ctx.fillStyle = g1;
+  ctx.fillRect(x, botY, PIPE_W, H - botY);
+  ctx.fillStyle = '#e8c860';
+  ctx.fillRect(x - 4, botY, PIPE_W + 8, 25);
+
+  // Glasses on bottom
+  for (let i = 0; i < 2; i++) drawGlass(x + 15 + i * 25, botY + 28 + i * 3);
+}
+
+function drawGlass(gx, gy) {
+  ctx.fillStyle = '#ffeaa7';
+  ctx.globalAlpha = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(gx - 4, gy); ctx.lineTo(gx + 4, gy);
+  ctx.lineTo(gx + 3, gy + 10); ctx.lineTo(gx - 3, gy + 10);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ffd700';
+  ctx.fillRect(gx - 1, gy + 10, 2, 5);
+  ctx.beginPath(); ctx.ellipse(gx, gy + 16, 4, 1.5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function drawFlowerRing(x, gapCenter, gap) {
+  const topH = gapCenter - gap / 2;
+  const botY = gapCenter + gap / 2;
+
+  // Vine posts
+  for (let y = 0; y < topH; y += 5) {
+    ctx.fillStyle = y % 10 < 5 ? '#228b22' : '#2ecc40';
+    ctx.fillRect(x + PIPE_W / 2 - 4, y, 8, 5);
+  }
+  for (let y = botY; y < H; y += 5) {
+    ctx.fillStyle = y % 10 < 5 ? '#228b22' : '#2ecc40';
+    ctx.fillRect(x + PIPE_W / 2 - 4, y, 8, 5);
+  }
+
+  // Flower rings at gap edges
+  drawFlowerRingAt(x + PIPE_W / 2, topH, PIPE_W / 2 + 8);
+  drawFlowerRingAt(x + PIPE_W / 2, botY, PIPE_W / 2 + 8);
+
+  // Side flowers
+  const colors = ['#ff69b4', '#ff6b6b', '#ffd700', '#ff8c00', '#fff'];
+  for (let i = 0; i < 5; i++) {
+    const fy = topH + 5 + Math.sin(i + Date.now() / 500) * 3;
+    ctx.fillStyle = colors[i % colors.length];
+    ctx.beginPath(); ctx.arc(x + (i % 2 ? -3 : PIPE_W + 3), fy, 5, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function drawFlowerRingAt(cx, cy, r) {
+  const count = 10;
+  for (let i = 0; i < count; i++) {
+    const a = (i / count) * Math.PI * 2 + Date.now() / 3000;
+    const fx = cx + Math.cos(a) * r;
+    const fy = cy + Math.sin(a) * r;
+    ctx.fillStyle = ['#ff69b4', '#ff6b6b', '#ffd700', '#ff8c00', '#e74c3c'][i % 5];
+    ctx.beginPath(); ctx.arc(fx, fy, 5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.fillStyle = '#228b22';
+  for (let i = 0; i < count; i++) {
+    const a = (i / count) * Math.PI * 2 + Math.PI / count + Date.now() / 3000;
+    const fx = cx + Math.cos(a) * (r - 3);
+    const fy = cy + Math.sin(a) * (r - 3);
+    ctx.beginPath(); ctx.arc(fx, fy, 3, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function drawCake(x, gapCenter, gap) {
+  const topH = gapCenter - gap / 2;
+  const botY = gapCenter + gap / 2;
+
+  // Top cake (hanging down)
+  const layers1 = [
+    { y: 0, w: PIPE_W, h: topH * 0.4, color: '#fff5ee' },
+    { y: topH * 0.4, w: PIPE_W - 8, h: topH * 0.3, color: '#ffecd2' },
+    { y: topH * 0.7, w: PIPE_W - 16, h: topH * 0.3, color: '#fff5ee' },
+  ];
+  let ly = 0;
+  for (const l of layers1) {
+    ctx.fillStyle = l.color;
+    const lx = x + (PIPE_W - l.w) / 2;
+    ctx.fillRect(lx, ly, l.w, l.h);
+    ctx.strokeStyle = '#ffb6c1'; ctx.lineWidth = 2; ctx.strokeRect(lx, ly, l.w, l.h);
+    // Drip
+    for (let i = 0; i < 3; i++) {
+      const dx = lx + 8 + i * (l.w / 3);
+      ctx.fillStyle = '#ffc0cb';
+      ctx.fillRect(dx, ly + l.h - 2, 6, 8 + Math.sin(Date.now() / 400 + i) * 3);
+    }
+    ly += l.h;
+  }
+
+  // Bottom cake (rising up)
+  const bh = H - botY;
+  const layers2 = [
+    { h: bh * 0.35, w: PIPE_W - 16, color: '#fff5ee' },
+    { h: bh * 0.35, w: PIPE_W - 8, color: '#ffecd2' },
+    { h: bh * 0.3, w: PIPE_W, color: '#fff5ee' },
+  ];
+  let by = botY;
+  for (const l of layers2) {
+    ctx.fillStyle = l.color;
+    const lx = x + (PIPE_W - l.w) / 2;
+    ctx.fillRect(lx, by, l.w, l.h);
+    ctx.strokeStyle = '#ffb6c1'; ctx.lineWidth = 2; ctx.strokeRect(lx, by, l.w, l.h);
+    by += l.h;
+  }
+
+  // Cherry on top of bottom cake
+  ctx.fillStyle = '#ff0000';
+  ctx.beginPath(); ctx.arc(x + PIPE_W / 2, botY + 5, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#228b22';
+  ctx.fillRect(x + PIPE_W / 2 - 1, botY - 4, 2, 6);
+}
+
+function drawGuests(x, gapCenter, gap, obstacle) {
+  const topH = gapCenter - gap / 2;
+  const botY = gapCenter + gap / 2;
+
+  // Decorative posts
+  ctx.fillStyle = '#daa520';
+  ctx.fillRect(x + 5, 0, 8, topH);
+  ctx.fillRect(x + PIPE_W - 13, 0, 8, topH);
+  ctx.fillRect(x + 5, botY, 8, H - botY);
+  ctx.fillRect(x + PIPE_W - 13, botY, 8, H - botY);
+
+  // Guests at top (hanging down)
+  for (const g of obstacle.guests) {
+    g.frame += 0.1;
+    const gy = topH - 35 + Math.sin(g.frame) * 5;
+    drawGuestFigure(x + g.x, gy, false);
+  }
+
+  // Guests at bottom
+  for (const g of obstacle.guests) {
+    const gy = botY + 5 + Math.sin(g.frame + 2) * 3;
+    drawGuestFigure(x + g.x, gy, true);
+  }
+
+  // Confetti
+  const confettiColors = ['#ff69b4', '#ffd700', '#87ceeb', '#ff6b6b', '#98fb98'];
+  for (let i = 0; i < 12; i++) {
+    const cx2 = x + Math.sin(Date.now() / 300 + i * 1.5) * PIPE_W * 0.8;
+    const cy2 = gapCenter + Math.cos(Date.now() / 400 + i * 2) * gap * 0.3;
+    ctx.fillStyle = confettiColors[i % confettiColors.length];
+    ctx.fillRect(cx2, cy2, 4, 4);
+  }
+}
+
+function drawGuestFigure(gx, gy, upright) {
+  const dir = upright ? 1 : -1;
+  // Body
+  ctx.fillStyle = '#5dade2';
+  ctx.fillRect(gx - 5, gy, 10, 15 * dir);
+  // Head
+  ctx.fillStyle = '#ffdbac';
+  ctx.beginPath(); ctx.arc(gx, gy - 3 * dir, 7, 0, Math.PI * 2); ctx.fill();
+  // Hair
+  ctx.fillStyle = '#4a2800';
+  ctx.beginPath(); ctx.arc(gx, gy - 6 * dir, 7, upright ? -Math.PI : 0, upright ? 0 : Math.PI); ctx.fill();
+  // Arms (throwing confetti)
+  const armAngle = Math.sin(Date.now() / 200) * 0.5;
+  ctx.strokeStyle = '#ffdbac';
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(gx - 5, gy + 3 * dir);
+  ctx.lineTo(gx - 14, gy + (3 - 12 * Math.cos(armAngle)) * dir);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(gx + 5, gy + 3 * dir);
+  ctx.lineTo(gx + 14, gy + (3 - 12 * Math.cos(-armAngle)) * dir);
+  ctx.stroke();
+  // Hand confetti
+  ctx.fillStyle = ['#ff69b4', '#ffd700', '#87ceeb'][Math.floor(Date.now() / 200) % 3];
+  ctx.beginPath(); ctx.arc(gx - 14, gy + (3 - 12 * Math.cos(armAngle)) * dir, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(gx + 14, gy + (3 - 12 * Math.cos(-armAngle)) * dir, 3, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawBouquetItem(item) {
+  const by = item.y + Math.sin(item.bobPhase + Date.now() / 300) * 10;
+  // Glow
+  ctx.globalAlpha = 0.2 + Math.sin(Date.now() / 300) * 0.1;
+  ctx.fillStyle = '#ffd700';
+  ctx.beginPath(); ctx.arc(item.x + 15, by + 15, 20, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = 1;
+  // Bouquet
+  const bx = item.x + 15, bby = by + 10;
+  ctx.fillStyle = '#ff69b4';
+  ctx.beginPath(); ctx.arc(bx, bby, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(bx - 4, bby - 3, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffd700';
+  ctx.beginPath(); ctx.arc(bx + 4, bby - 3, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ff1493';
+  ctx.beginPath(); ctx.arc(bx, bby + 2, 3, 0, Math.PI * 2); ctx.fill();
+  // Stem
+  ctx.strokeStyle = '#228b22';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(bx, bby + 8); ctx.lineTo(bx, bby + 18); ctx.stroke();
+  // Leaves
+  ctx.fillStyle = '#2ecc40';
+  ctx.beginPath(); ctx.ellipse(bx - 5, bby + 14, 4, 2, -0.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(bx + 5, bby + 16, 4, 2, 0.5, 0, Math.PI * 2); ctx.fill();
+  // Star
+  ctx.fillStyle = '#ffd700';
+  const sa = Date.now() / 500;
+  for (let i = 0; i < 5; i++) {
+    const a = sa + (i / 5) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.arc(bx + Math.cos(a) * 16, bby + Math.sin(a) * 16, 2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// ═══════════════════════════════════════════════════════
+//  BACKGROUND
+// ═══════════════════════════════════════════════════════
+const clouds = Array.from({ length: 8 }, (_, i) => ({
+  x: Math.random() * W, y: 30 + Math.random() * 120,
+  w: 50 + Math.random() * 60, speed: 0.3 + Math.random() * 0.4
+}));
+const stars = Array.from({ length: 40 }, () => ({
+  x: Math.random() * W, y: Math.random() * (H * 0.6),
+  r: 0.5 + Math.random() * 2, twinkle: Math.random() * Math.PI * 2
+}));
+
+function getTimeOfDay(score) {
+  if (score < 15) return 0;
+  if (score < 35) return Math.min(1, (score - 15) / 20);
+  return 1 + Math.min(1, (score - 35) / 30);
+}
+
+function drawBackground() {
+  const tod = getTimeOfDay(score);
+  let skyTop, skyBot, sunColor, sunY;
+
+  if (tod < 1) {
+    skyTop = lerpC('#87CEEB', '#ff7e5f', tod);
+    skyBot = lerpC('#e0f0ff', '#feb47b', tod);
+    sunColor = lerpC('#ffd700', '#ff4500', tod);
+    sunY = lerp(80, 200, tod);
+  } else {
+    const t2 = tod - 1;
+    skyTop = lerpC('#ff7e5f', '#0c1445', t2);
+    skyBot = lerpC('#feb47b', '#1a1a4e', t2);
+    sunColor = lerpC('#ff4500', '#f5f5dc', t2);
+    sunY = lerp(200, 60, t2);
+  }
+
+  // Sky gradient
+  const skyG = ctx.createLinearGradient(0, 0, 0, H * 0.7);
+  skyG.addColorStop(0, skyTop);
+  skyG.addColorStop(1, skyBot);
+  ctx.fillStyle = skyG;
+  ctx.fillRect(0, 0, W, H);
+
+  // Stars (night)
+  if (tod > 1) {
+    const alpha = Math.min(1, (tod - 1) * 1.5);
+    for (const s of stars) {
+      s.twinkle += 0.03;
+      ctx.globalAlpha = alpha * (0.5 + Math.sin(s.twinkle) * 0.5);
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Sun / Moon
+  ctx.fillStyle = sunColor;
+  ctx.beginPath(); ctx.arc(W - 70, sunY, 25, 0, Math.PI * 2); ctx.fill();
+  if (tod >= 1.5) {
+    ctx.fillStyle = skyTop;
+    ctx.beginPath(); ctx.arc(W - 62, sunY - 5, 20, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Clouds
+  const cloudAlpha = tod > 1.5 ? lerp(0.6, 0.1, tod - 1.5) : 0.7;
+  ctx.globalAlpha = cloudAlpha;
+  ctx.fillStyle = '#fff';
+  for (const c of clouds) {
+    c.x -= c.speed;
+    if (c.x + c.w < 0) { c.x = W + 50; c.y = 30 + Math.random() * 120; }
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, c.w * 0.25, 0, Math.PI * 2);
+    ctx.arc(c.x + c.w * 0.25, c.y - c.w * 0.12, c.w * 0.3, 0, Math.PI * 2);
+    ctx.arc(c.x + c.w * 0.55, c.y, c.w * 0.28, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Ground
+  const gndG = ctx.createLinearGradient(0, H - 50, 0, H);
+  gndG.addColorStop(0, '#90EE90'); gndG.addColorStop(1, '#228B22');
+  ctx.fillStyle = gndG;
+  ctx.fillRect(0, H - 50, W, 50);
+
+  // Grass tufts
+  ctx.strokeStyle = '#2ecc40';
+  ctx.lineWidth = 2;
+  for (let x = 0; x < W; x += 12) {
+    const gh = 6 + Math.sin(x + Date.now() / 400) * 3;
+    ctx.beginPath(); ctx.moveTo(x, H - 50); ctx.lineTo(x + 3, H - 50 - gh); ctx.stroke();
+  }
+
+  // Flowers on ground
+  const gColors = ['#ff69b4', '#ffd700', '#ff6b6b', '#fff'];
+  for (let x = 20; x < W; x += 45) {
+    ctx.fillStyle = gColors[Math.floor(x / 45) % gColors.length];
+    ctx.beginPath(); ctx.arc(x, H - 53, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffd700';
+    ctx.beginPath(); ctx.arc(x, H - 53, 1.5, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+// ═══════════════════════════════════════════════════════
+//  UI
+// ═══════════════════════════════════════════════════════
+function drawScore() {
+  ctx.fillStyle = '#fff';
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 4;
+  ctx.font = 'bold 36px Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.strokeText(score, W / 2, 50);
+  ctx.fillText(score, W / 2, 50);
+}
+
+function drawEnergyBar() {
+  const bw = 140, bh = 16, bx = W - bw - 15, by = 15;
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillRect(bx - 2, by - 2, bw + 4, bh + 4);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(bx, by, bw, bh);
+  const ratio = bouquetEnergy / BOUQUET_MAX;
+  const eg = ctx.createLinearGradient(bx, by, bx + bw * ratio, by);
+  eg.addColorStop(0, '#ff69b4'); eg.addColorStop(1, '#ff1493');
+  ctx.fillStyle = eg;
+  ctx.fillRect(bx, by, bw * ratio, bh);
+  ctx.strokeStyle = '#c0392b';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(bx, by, bw, bh);
+  // Bouquet icon
+  ctx.fillStyle = '#ff69b4';
+  ctx.beginPath(); ctx.arc(bx - 12, by + bh / 2, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(bx - 14, by + bh / 2 - 2, 3, 0, Math.PI * 2); ctx.fill();
+  // Ready indicator
+  if (bouquetEnergy >= BOUQUET_MAX) {
+    ctx.fillStyle = '#ffd700';
+    ctx.font = 'bold 11px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('按住冲刺!', bx + bw / 2, by + bh + 14);
+  }
+}
+
+function drawSprintEffect() {
+  if (!sprinting) return;
+  const alpha = Math.min(1, sprintTimer / 30) * 0.3;
+  ctx.fillStyle = `rgba(255,105,180,${alpha})`;
+  ctx.fillRect(0, 0, W, H);
+  for (let i = 0; i < 5; i++) {
+    const sx = bride.x + Math.random() * bride.w;
+    const sy = Math.random() * H;
+    ctx.strokeStyle = `rgba(255,215,0,${alpha * 2})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(sx - 30 - Math.random() * 30, sy);
+    ctx.stroke();
+  }
+}
+
+// ═══════════════════════════════════════════════════════
+//  GAME STATE
+// ═══════════════════════════════════════════════════════
+let state = 'menu'; // menu | skin | playing | dying | gameover
+let score = 0;
+let frameCount = 0;
+let bouquetEnergy = 0;
+const BOUQUET_MAX = 100;
+let sprinting = false, sprintTimer = 0;
+
+// Dying animation
+let dyingTimer = 0, dyingPhase = 0, cakeLayers = [];
+const DYING_FALL = 90, DYING_SPLAT = 45, DYING_SINK = 60, DYING_TEXT = 80;
+
+function resetGame() {
+  score = 0;
+  frameCount = 0;
+  bouquetEnergy = 0;
+  sprinting = false;
+  sprintTimer = 0;
+  obstacles.length = 0;
+  particles.length = 0;
+  lastPipe = Date.now();
+  lastBouquet = Date.now();
+  bride.reset();
+}
+
+function startDying() {
+  state = 'dying';
+  dyingTimer = 0;
+  dyingPhase = 0;
+  bride.vy = -4;
+  cakeLayers = [];
+  for (let i = 0; i < 5; i++)
+    cakeLayers.push({ vy: -8 - Math.random() * 6, vx: (Math.random() - 0.5) * 4, y: bride.y + 10, rot: 0, color: ['#fff5ee', '#ffecd2', '#ffc0cb'][i % 3] });
+}
+
+function checkUnlocks() {
+  if (!unlockedSkins.includes('rose') && totalBouquets >= 5) {
+    unlockedSkins.push('rose');
+    SKINS[1].unlocked = true;
+  }
+  if (!unlockedSkins.includes('ocean') && bestScore >= 30) {
+    unlockedSkins.push('ocean');
+    SKINS[2].unlocked = true;
+  }
+  if (!unlockedSkins.includes('golden') && bestScore >= 50) {
+    unlockedSkins.push('golden');
+    SKINS[3].unlocked = true;
+  }
+  saveProgress();
+}
+
+// ═══════════════════════════════════════════════════════
+//  UPDATE & DRAW PER STATE
+// ═══════════════════════════════════════════════════════
+
+function updatePlaying(dt) {
+  frameCount++;
+
+  // Flap
+  if (inputJust) { bride.flap(); spawnParticles(bride.cx, bride.cy + 20, '#ffd700', 3, 3); }
+  bride.update(dt);
+
+  // Sprint
+  if (inputDown && bouquetEnergy >= BOUQUET_MAX && !sprinting) {
+    sprinting = true;
+    sprintTimer = 180;
+    bouquetEnergy = 0;
+  }
+  if (sprinting) {
+    sprintTimer -= dt;
+    if (sprintTimer <= 0) { sprinting = false; sprintTimer = 0; }
+  }
+
+  // Obstacles
+  const now = Date.now();
+  const speed = (PIPE_SPEED + score * 0.05) * (sprinting ? 1.5 : 1) * dt;
+
+  if (now - lastPipe > (sprinting ? PIPE_INTERVAL * 0.6 : PIPE_INTERVAL)) {
+    spawnObstacle();
+    lastPipe = now;
+  }
+  if (now - lastBouquet > BOUQUET_INTERVAL) {
+    spawnBouquetItem();
+    lastBouquet = now;
+  }
+
+  const brideR = bride.collisionRect();
+
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    const o = obstacles[i];
+    o.x -= speed;
+
+    if (o.isBouquet) {
+      if (o.collected) continue;
+      o.bobPhase += 0.03 * dt;
+      const by = o.y + Math.sin(o.bobPhase) * 10;
+      const bRect = { x: o.x, y: by, w: 30, h: 30 };
+      if (rectOverlap(brideR.x, brideR.y, brideR.w, brideR.h, bRect.x, bRect.y, bRect.w, bRect.h)) {
+        o.collected = true;
+        bouquetEnergy = Math.min(BOUQUET_MAX, bouquetEnergy + 35);
+        totalBouquets++;
+        spawnParticles(o.x + 15, by + 15, '#ffd700', 12, 6);
+        spawnParticles(o.x + 15, by + 15, '#ff69b4', 8, 5);
+      }
+      if (o.x < -40) obstacles.splice(i, 1);
+      continue;
+    }
+
+    // Score
+    if (!o.passed && o.x + PIPE_W < bride.x) {
+      o.passed = true;
+      score++;
+      spawnParticles(bride.x + 10, bride.y + 10, '#ffd700', 5, 3);
+    }
+
+    // Collision (skip if sprinting)
+    if (!sprinting) {
+      const topH = o.gapCenter - o.gap / 2;
+      const botY = o.gapCenter + o.gap / 2;
+
+      // Simplified hitbox: slightly smaller gap for fairness
+      const hitboxGap = o.gap * 0.85;
+      const hitboxTop = o.gapCenter - hitboxGap / 2;
+      const hitboxBot = o.gapCenter + hitboxGap / 2;
+
+      if (o.x < brideR.x + brideR.w && o.x + PIPE_W > brideR.x) {
+        if (brideR.y < hitboxTop || brideR.y + brideR.h > hitboxBot) {
+          startDying();
+          return;
+        }
+      }
+    }
+
+    if (o.x < -PIPE_W - 20) obstacles.splice(i, 1);
+  }
+
+  // Bounds
+  if (bride.y > H - 50 - bride.h) {
+    bride.y = H - 50 - bride.h;
+    startDying();
+    return;
+  }
+  if (bride.y < -bride.h) {
+    bride.y = -bride.h;
+    bride.vy = 0;
+  }
+
+  updateParticles(dt);
+}
+
+function drawPlaying() {
+  drawBackground();
+  for (const o of obstacles) {
+    if (o.isBouquet) { if (!o.collected) drawBouquetItem(o); continue; }
+    const drawFns = [drawChampagneTower, drawFlowerRing, drawCake, drawGuests];
+    drawFns[o.type](o.x, o.gapCenter, o.gap, o);
+  }
+  bride.draw();
+  drawSprintEffect();
+  drawParticles();
+  drawScore();
+  drawEnergyBar();
+}
+
+function updateDying(dt) {
+  dyingTimer += dt;
+
+  if (dyingPhase === 0) {
+    bride.vy += 0.4 * dt;
+    bride.y  += bride.vy * dt;
+    bride.rot += 0.08 * dt;
+    if (dyingTimer > DYING_FALL) {
+      dyingPhase = 1;
+      dyingTimer = 0;
+      bride.y = H - 120;
+      bride.vy = 0;
+      for (let i = 0; i < 20; i++)
+        spawnParticles(bride.cx + (Math.random() - 0.5) * 60, bride.cy + 20, '#fff5ee', 2, 6);
+      spawnParticles(bride.cx, bride.cy, '#ffc0cb', 15, 8);
+    }
+  } else if (dyingPhase === 1) {
+    for (const cl of cakeLayers) {
+      cl.vy += 0.3 * dt;
+      cl.y  += cl.vy * dt;
+      cl.rot += 0.1 * dt;
+      if (cl.y > H - 120) { cl.y = H - 120; cl.vy *= -0.3; }
+    }
+    bride.y += 0.8 * dt;
+    bride.rot *= 0.98;
+    if (dyingTimer > DYING_SPLAT) {
+      dyingPhase = 2;
+      dyingTimer = 0;
+    }
+  } else if (dyingPhase === 2) {
+    bride.y += 0.3 * dt;
+    bride.rot = Math.sin(dyingTimer * 0.1) * 0.05;
+    if (dyingTimer > DYING_SINK) {
+      dyingPhase = 3;
+      dyingTimer = 0;
+      if (score > bestScore) bestScore = score;
+      checkUnlocks();
+    }
+  }
+
+  updateParticles(dt);
+}
+
+function drawDying() {
+  drawBackground();
+
+  // Cake layers on ground
+  for (const cl of cakeLayers) {
+    ctx.save();
+    ctx.translate(bride.cx + cl.vx * 20, cl.y);
+    ctx.rotate(cl.rot);
+    ctx.fillStyle = cl.color;
+    ctx.fillRect(-18, -6, 36, 12);
+    ctx.strokeStyle = '#ffb6c1'; ctx.lineWidth = 1; ctx.strokeRect(-18, -6, 36, 12);
+    ctx.restore();
+  }
+
+  // Cake base
+  ctx.fillStyle = '#fff5ee';
+  ctx.fillRect(bride.cx - 50, H - 130, 100, 40);
+  ctx.fillStyle = '#ffecd2';
+  ctx.fillRect(bride.cx - 45, H - 130, 90, 12);
+  ctx.fillStyle = '#ffc0cb';
+  ctx.fillRect(bride.cx - 48, H - 95, 96, 8);
+
+  // Bride
+  if (dyingPhase < 3) {
+    ctx.save();
+    ctx.globalAlpha = dyingPhase === 2 ? 0.5 + Math.sin(dyingTimer * 0.2) * 0.3 : 1;
+    bride.draw();
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+
+  drawParticles();
+
+  // Phase text
+  if (dyingPhase === 1 && dyingTimer > 15) {
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 3;
+    ctx.font = 'bold 28px Arial';
+    ctx.textAlign = 'center';
+    ctx.strokeText('掉进蛋糕啦!', W / 2, H / 2 - 30);
+    ctx.fillText('掉进蛋糕啦!', W / 2, H / 2 - 30);
+  }
+
+  if (dyingPhase === 3) {
+    drawGameOverUI();
+  }
+}
+
+function drawGameOverUI() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = '#fff';
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 4;
+  ctx.textAlign = 'center';
+
+  ctx.font = 'bold 32px Arial';
+  ctx.strokeText('游戏结束', W / 2, H * 0.22);
+  ctx.fillText('游戏结束', W / 2, H * 0.22);
+
+  ctx.font = 'bold 52px Arial';
+  ctx.strokeText(score, W / 2, H * 0.36);
+  ctx.fillText(score, W / 2, H * 0.36);
+
+  ctx.font = '18px Arial';
+  ctx.fillStyle = '#ffd700';
+  ctx.fillText('最佳: ' + bestScore, W / 2, H * 0.42);
+  ctx.fillStyle = '#fff';
+  ctx.fillText('已收集捧花: ' + totalBouquets, W / 2, H * 0.46);
+
+  // Retry button
+  const bx = W / 2 - 80, by2 = H * 0.54, bw = 160, bh = 48;
+  ctx.fillStyle = 'rgba(255,255,255,0.15)';
+  ctx.fillRect(bx, by2, bw, bh);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(bx, by2, bw, bh);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px Arial';
+  ctx.fillText('再来一次', W / 2, by2 + 32);
+
+  // Skin button
+  const sy = H * 0.66;
+  ctx.fillStyle = 'rgba(255,255,255,0.1)';
+  ctx.fillRect(bx, sy, bw, bh);
+  ctx.strokeStyle = '#ff69b4';
+  ctx.strokeRect(bx, sy, bw, bh);
+  ctx.fillStyle = '#ff69b4';
+  ctx.fillText('换装衣柜', W / 2, sy + 32);
+
+  // Hint
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.font = '14px Arial';
+  ctx.fillText('点击重试 | 右侧换装', W / 2, H * 0.80);
+}
+
+function drawMenu() {
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#fce4ec'); grad.addColorStop(0.5, '#f8bbd0'); grad.addColorStop(1, '#f48fb1');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Decorative hearts
+  ctx.globalAlpha = 0.15;
+  ctx.fillStyle = '#fff';
+  const hearts = [[50,80,30],[320,120,20],[100,350,25],[280,400,15],[200,100,18]];
+  for (const [hx, hy, hr] of hearts) {
+    ctx.beginPath(); ctx.arc(hx, hy, hr, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(hx + hr * 1.5, hy, hr, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Title
+  ctx.fillStyle = '#fff';
+  ctx.strokeStyle = '#c0392b';
+  ctx.lineWidth = 5;
+  ctx.font = 'bold 42px Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.strokeText('新娘快飞', W / 2, 160);
+  ctx.fillText('新娘快飞', W / 2, 160);
+
+  ctx.font = '16px Arial';
+  ctx.fillStyle = '#fff';
+  ctx.strokeStyle = '#c0392b';
+  ctx.lineWidth = 2;
+  ctx.strokeText('Wedding Flappy', W / 2, 190);
+  ctx.fillText('Wedding Flappy', W / 2, 190);
+
+  // Bride preview
+  bride.x = W / 2 - 25; bride.y = 210;
+  bride.rot = Math.sin(Date.now() / 500) * 0.1;
+  bride.draw();
+
+  // Start button
+  const pulse = Math.sin(Date.now() / 300) * 3;
+  const sx = W / 2 - 90, sy = 340 + pulse, sw = 180, sh = 55;
+  ctx.fillStyle = 'rgba(255,255,255,0.2)';
+  ctx.beginPath();
+  ctx.moveTo(sx + 10, sy); ctx.lineTo(sx + sw - 10, sy);
+  ctx.quadraticCurveTo(sx + sw, sy, sx + sw, sy + 10);
+  ctx.lineTo(sx + sw, sy + sh - 10);
+  ctx.quadraticCurveTo(sx + sw, sy + sh, sx + sw - 10, sy + sh);
+  ctx.lineTo(sx + 10, sy + sh);
+  ctx.quadraticCurveTo(sx, sy + sh, sx, sy + sh - 10);
+  ctx.lineTo(sx, sy + 10);
+  ctx.quadraticCurveTo(sx, sy, sx + 10, sy);
+  ctx.fill();
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 24px Arial';
+  ctx.fillText('点击开始', W / 2, sy + 36);
+
+  // Skin button
+  ctx.fillStyle = 'rgba(255,255,255,0.1)';
+  ctx.fillRect(W / 2 - 70, 420, 140, 42);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(W / 2 - 70, 420, 140, 42);
+  ctx.fillStyle = '#fff';
+  ctx.font = '18px Arial';
+  ctx.fillText('换装衣柜', W / 2, 447);
+
+  // High score
+  if (bestScore > 0) {
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.font = '16px Arial';
+    ctx.fillText('最佳: ' + bestScore + '  捧花: ' + totalBouquets, W / 2, 500);
+  }
+
+  // Instructions
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.font = '14px Arial';
+  ctx.fillText('点击 / 空格 = 飞 | 按住 = 冲刺', W / 2, 540);
+  ctx.fillText('收集捧花充能，解锁新皮肤!', W / 2, 562);
+}
+
+function drawSkinScreen() {
+  ctx.fillStyle = '#2c1810';
+  ctx.fillRect(0, 0, W, H);
+
+  // Decorative pattern
+  ctx.globalAlpha = 0.05;
+  ctx.fillStyle = '#ffd700';
+  for (let x = 0; x < W; x += 40)
+    for (let y = 0; y < H; y += 40) {
+      ctx.beginPath(); ctx.arc(x + 20, y + 20, 2, 0, Math.PI * 2); ctx.fill();
+    }
+  ctx.globalAlpha = 1;
+
+  // Title
+  ctx.fillStyle = '#ffd700';
+  ctx.font = 'bold 28px Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('换装衣柜', W / 2, 50);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.font = '14px Arial';
+  ctx.fillText('收集捧花或达成分数解锁新皮肤', W / 2, 75);
+
+  // Skin cards
+  const cardW = 150, cardH = 200, gap = 15;
+  const startX = (W - (cardW * 2 + gap)) / 2;
+
+  for (let i = 0; i < SKINS.length; i++) {
+    const skin = SKINS[i];
+    const col = i % 2, row = Math.floor(i / 2);
+    const cx2 = startX + col * (cardW + gap);
+    const cy2 = 95 + row * (cardH + gap);
+
+    const isSel = i === curSkinIdx;
+    const locked = !skin.unlocked;
+
+    // Card background
+    ctx.fillStyle = locked ? 'rgba(255,255,255,0.05)' : (isSel ? 'rgba(255,105,180,0.15)' : 'rgba(255,255,255,0.08)');
+    ctx.fillRect(cx2, cy2, cardW, cardH);
+    ctx.strokeStyle = locked ? 'rgba(255,255,255,0.1)' : (isSel ? '#ff69b4' : 'rgba(255,255,255,0.2)');
+    ctx.lineWidth = isSel ? 3 : 1;
+    ctx.strokeRect(cx2, cy2, cardW, cardH);
+
+    if (locked) {
+      // Lock icon
+      ctx.fillStyle = 'rgba(255,255,255,0.3)';
+      ctx.font = '32px Arial';
+      ctx.fillText('🔒', cx2 + cardW / 2, cy2 + 80);
+      ctx.font = '13px Arial';
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      ctx.fillText(skin.unlockText || '未解锁', cx2 + cardW / 2, cy2 + 110);
+    } else {
+      // Mini bride preview
+      ctx.save();
+      ctx.translate(cx2 + cardW / 2, cy2 + 60);
+      const origSkin = curSkinIdx;
+      curSkinIdx = i;
+      ctx.scale(0.9, 0.9);
+      bride.draw();
+      curSkinIdx = origSkin;
+      ctx.restore();
+    }
+
+    // Name
+    ctx.fillStyle = locked ? 'rgba(255,255,255,0.3)' : '#fff';
+    ctx.font = 'bold 15px Arial';
+    ctx.fillText(skin.name, cx2 + cardW / 2, cy2 + cardH - 30);
+
+    // Selected badge
+    if (isSel) {
+      ctx.fillStyle = '#ff69b4';
+      ctx.font = 'bold 12px Arial';
+      ctx.fillText('使用中', cx2 + cardW / 2, cy2 + cardH - 12);
+    }
+  }
+
+  // Back button
+  const bx = W / 2 - 60, by2 = H - 60;
+  ctx.fillStyle = 'rgba(255,255,255,0.1)';
+  ctx.fillRect(bx, by2, 120, 40);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx, by2, 120, 40);
+  ctx.fillStyle = '#fff';
+  ctx.font = '16px Arial';
+  ctx.fillText('返回', W / 2, by2 + 26);
+}
+
+// ═══════════════════════════════════════════════════════
+//  MAIN LOOP
+// ═══════════════════════════════════════════════════════
+let lastTime = 0;
+
+function loop(time) {
+  requestAnimationFrame(loop);
+  const dt = Math.min((time - lastTime) / 16.667, 3);
+  lastTime = time;
+
+  ctx.clearRect(0, 0, W, H);
+
+  switch (state) {
+    case 'menu':
+      drawMenu();
+      if (inputJust) {
+        // Check skin button
+        if (inputY >= 420 && inputY <= 462 && inputX >= W / 2 - 70 && inputX <= W / 2 + 70) {
+          state = 'skin';
+        } else {
+          resetGame();
+          state = 'playing';
+        }
+      }
+      break;
+
+    case 'skin':
+      drawSkinScreen();
+      if (inputJust) {
+        // Back button
+        if (inputY >= H - 60 && inputY <= H - 20) {
+          state = 'menu';
+        } else {
+          // Check skin cards
+          const cardW = 150, cardH = 200, gap = 15;
+          const startX = (W - (cardW * 2 + gap)) / 2;
+          for (let i = 0; i < SKINS.length; i++) {
+            const col = i % 2, row = Math.floor(i / 2);
+            const cx2 = startX + col * (cardW + gap);
+            const cy2 = 95 + row * (cardH + gap);
+            if (inputX >= cx2 && inputX <= cx2 + cardW && inputY >= cy2 && inputY <= cy2 + cardH) {
+              if (SKINS[i].unlocked) {
+                curSkinIdx = i;
+                saveProgress();
+              }
+            }
+          }
+        }
+      }
+      break;
+
+    case 'playing':
+      updatePlaying(dt);
+      drawPlaying();
+      break;
+
+    case 'dying':
+      updateDying(dt);
+      drawDying();
+      // Handle button clicks during game over UI (phase 3)
+      if (dyingPhase === 3 && inputJust) {
+        const bx = W / 2 - 80;
+        // Retry button
+        if (inputY >= H * 0.54 && inputY <= H * 0.54 + 48 && inputX >= bx && inputX <= bx + 160) {
+          resetGame();
+          state = 'playing';
+        }
+        // Skin button
+        if (inputY >= H * 0.66 && inputY <= H * 0.66 + 48 && inputX >= bx && inputX <= bx + 160) {
+          state = 'skin';
+        }
+      }
+      break;
+  }
+
+  inputJust = false;
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
